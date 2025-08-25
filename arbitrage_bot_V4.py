@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 import requests
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Исправление кодировки для Windows
 sys.stdout.reconfigure(encoding='utf-8') if hasattr(sys.stdout, 'reconfigure') else None
@@ -120,6 +121,12 @@ class ArbitrageBot:
         self.last_rpc_switch = 0
         self.rpc_switch_interval = 300  # 5 минут между переключениями RPC
         self.token_prices = {}  # Кэш цен токенов
+        self.rpc_health = {url: {"success": 0, "fail": 0, "latency_ms": 0.0} for url in RPC_URLS}
+        self._ttl_caches = {
+            "pair": {},            # (dex, tokenA, tokenB) -> (address, exp)
+            "amounts_out": {},     # (dex, path_tuple, amount_in_wei) -> (amounts, exp)
+            "native_usd": {},      # ("MATIC_USD",) -> (price_usd, exp)
+        }
         
         # Загрузка ABI из файлов
         self.erc20_abi = self.load_abi('erc20.abi')
@@ -179,10 +186,14 @@ class ArbitrageBot:
         """Инициализирует соединение с блокчейном"""
         for url in RPC_URLS:
             try:
+                start = time.time()
                 w3 = Web3(Web3.HTTPProvider(url, request_kwargs={'timeout': 60}))
                 if w3.is_connected():
                     block = w3.eth.block_number
-                    logging.info(f"Успешное подключение к Polygon через {url} (Блок #{block})")
+                    latency_ms = (time.time() - start) * 1000
+                    self.rpc_health[url]["latency_ms"] = latency_ms
+                    self.rpc_health[url]["success"] += 1
+                    logging.info(f"Успешное подключение к Polygon через {url} (Блок #{block}, {latency_ms:.0f} мс)")
                     return w3
                 else:
                     logging.warning(f"Не удалось подключиться к {url}")
@@ -203,15 +214,28 @@ class ArbitrageBot:
         current_index = RPC_URLS.index(current_url) if current_url in RPC_URLS else -1
         next_index = (current_index + 1) % len(RPC_URLS)
         
+        # Отсортируем RPC по качеству (меньше латентность, больше успехов)
+        scored = []
         for i in range(len(RPC_URLS)):
             url = RPC_URLS[(next_index + i) % len(RPC_URLS)]
+            h = self.rpc_health.get(url, {"success": 0, "fail": 0, "latency_ms": 999999})
+            score = (h["success"] - h["fail"]) - (h["latency_ms"] / 1000.0)
+            scored.append((score, url))
+        scored.sort(reverse=True)
+
+        for _, url in scored:
             try:
+                start = time.time()
                 self.w3 = Web3(Web3.HTTPProvider(url, request_kwargs={'timeout': 60}))
                 if self.w3.is_connected():
                     block = self.w3.eth.block_number
-                    logging.info(f"Переключились на RPC: {url} (Блок #{block})")
+                    latency_ms = (time.time() - start) * 1000
+                    self.rpc_health[url]["latency_ms"] = latency_ms
+                    self.rpc_health[url]["success"] += 1
+                    logging.info(f"Переключились на RPC: {url} (Блок #{block}, {latency_ms:.0f} мс)")
                     return True
             except Exception as e:
+                self.rpc_health[url]["fail"] += 1
                 logging.warning(f"Ошибка при переключении на {url}: {str(e)}")
         
         logging.error("Не удалось переключиться ни на один RPC")
@@ -231,6 +255,56 @@ class ArbitrageBot:
             return True
         except:
             return self.switch_rpc()
+
+    # ======================== УТИЛИТЫ КЭША И RETRY ========================
+    def _cache_get(self, cache_name, key):
+        cache = self._ttl_caches.get(cache_name, {})
+        value = cache.get(key)
+        if not value:
+            return None
+        data, exp = value
+        if time.time() > exp:
+            # expired
+            try:
+                del cache[key]
+            except Exception:
+                pass
+            return None
+        return data
+
+    def _cache_set(self, cache_name, key, data, ttl_seconds):
+        cache = self._ttl_caches.setdefault(cache_name, {})
+        cache[key] = (data, time.time() + ttl_seconds)
+
+    def rpc_call(self, fn, *, retries=3, initial_backoff=0.25, backoff_factor=2.0, on_error_log_prefix=""):
+        """Выполняет RPC-вызов с повторными попытками и экспоненциальной задержкой."""
+        attempt = 0
+        delay = initial_backoff
+        while True:
+            try:
+                start = time.time()
+                result = fn()
+                # учесть метрику текущего провайдера
+                try:
+                    url = self.w3.provider.endpoint_uri
+                    self.rpc_health[url]["success"] += 1
+                    self.rpc_health[url]["latency_ms"] = (time.time() - start) * 1000
+                except Exception:
+                    pass
+                return result
+            except Exception as e:
+                try:
+                    url = self.w3.provider.endpoint_uri
+                    self.rpc_health[url]["fail"] += 1
+                except Exception:
+                    pass
+                attempt += 1
+                if attempt > retries:
+                    if on_error_log_prefix:
+                        logging.error(f"{on_error_log_prefix}: {str(e)}")
+                    raise
+                time.sleep(delay)
+                delay *= backoff_factor
 
     def send_telegram_message(self, message):
         """Отправляет сообщение в Telegram"""
@@ -267,11 +341,10 @@ class ArbitrageBot:
         contract = self.w3.eth.contract(address=token_address, abi=self.erc20_abi)
         
         try:
-            decimals = contract.functions.decimals().call()
+            decimals = self.rpc_call(lambda: contract.functions.decimals().call(), on_error_log_prefix=f"Ошибка получения decimals для {token_symbol}")
             self.token_decimals[token_symbol] = decimals
             return decimals
-        except Exception as e:
-            logging.error(f"Ошибка получения decimals для {token_symbol}: {str(e)}")
+        except Exception:
             # Для стабильных монет возвращаем 6
             return 6 if token_symbol in ['USDT', 'USDC', 'DAI'] else 18
 
@@ -325,48 +398,72 @@ class ArbitrageBot:
         return price
 
     def check_pool_exists(self, dex_id, tokenA, tokenB):
-        """Проверяет существование пула ликвидности"""
+        """Проверяет существование пула ликвидности с кэшем адреса пары"""
         if not self.check_connection():
             return False
         
         tokenA_addr = TOKENS[tokenA]
         tokenB_addr = TOKENS[tokenB]
         factory = self.dex_contracts[dex_id]["factory"]
-        
+
+        key = (dex_id, tokenA_addr, tokenB_addr)
+        cached = self._cache_get("pair", key)
+        if cached is not None:
+            return cached != '0x0000000000000000000000000000000000000000'
+
         try:
-            pair_address = factory.functions.getPair(tokenA_addr, tokenB_addr).call()
+            pair_address = self.rpc_call(
+                lambda: factory.functions.getPair(tokenA_addr, tokenB_addr).call(),
+                on_error_log_prefix=f"Ошибка проверки пула {tokenA}/{tokenB} на {dex_id}"
+            )
+            # Кэшируем на 1 час
+            self._cache_set("pair", key, pair_address, ttl_seconds=3600)
             return pair_address != '0x0000000000000000000000000000000000000000'
-        except Exception as e:
-            logging.error(f"Ошибка проверки пула {tokenA}/{tokenB} на {dex_id}: {str(e)}")
+        except Exception:
             return False
 
+    def _get_amounts_out_cached(self, dex_id, amount_in_wei, path):
+        """Возвращает amountsOut с кэшем на 2 секунды."""
+        router = self.dex_contracts[dex_id]["router"]
+        path_tuple = tuple(path)
+        key = (dex_id, path_tuple, int(amount_in_wei))
+        cached = self._cache_get("amounts_out", key)
+        if cached is not None:
+            return cached
+        try:
+            amounts_out = self.rpc_call(
+                lambda: router.functions.getAmountsOut(amount_in_wei, list(path_tuple)).call(),
+                on_error_log_prefix=f"Ошибка getAmountsOut на {dex_id}"
+            )
+            self._cache_set("amounts_out", key, amounts_out, ttl_seconds=2)
+            return amounts_out
+        except Exception:
+            return []
+
     def get_dex_price(self, dex_id, token_in, token_out, amount_in):
-        """Получает цену обмена на конкретной DEX"""
+        """Получает цену обмена на конкретной DEX (с кэшем и маршрутизацией через WETH при необходимости)"""
         if not self.check_connection():
             return 0
         
-        # Проверяем существование прямого пула
-        direct_pool_exists = self.check_pool_exists(dex_id, token_in, token_out)
-        
-        # Если прямого пула нет, используем WETH как промежуточный токен
-        if not direct_pool_exists:
-            if token_in == "WETH" or token_out == "WETH":
-                return 0
-            return self.get_dex_price_via_weth(dex_id, token_in, token_out, amount_in)
-        
-        router = self.dex_contracts[dex_id]["router"]
         token_in_addr = TOKENS[token_in]
         token_out_addr = TOKENS[token_out]
         decimals_in = self.get_token_decimals(token_in)
         amount_in_wei = int(amount_in * (10 ** decimals_in))
-        
-        path = [token_in_addr, token_out_addr]
-        
+
+        # Определяем маршрут: прямой или через WETH
+        if self.check_pool_exists(dex_id, token_in, token_out):
+            path = [token_in_addr, token_out_addr]
+        else:
+            if token_in == "WETH" or token_out == "WETH":
+                return 0
+            weth_addr = TOKENS["WETH"]
+            path = [token_in_addr, weth_addr, token_out_addr]
+
         try:
-            amounts_out = router.functions.getAmountsOut(amount_in_wei, path).call()
+            amounts_out = self._get_amounts_out_cached(dex_id, amount_in_wei, path)
             if amounts_out and len(amounts_out) >= 2:
                 decimals_out = self.get_token_decimals(token_out)
-                return amounts_out[1] / (10 ** decimals_out)
+                return amounts_out[-1] / (10 ** decimals_out)
             return 0
         except exceptions.ContractLogicError as e:
             error_str = str(e)
@@ -380,94 +477,214 @@ class ArbitrageBot:
             return 0
 
     def get_dex_price_via_weth(self, dex_id, token_in, token_out, amount_in):
-        """Получает цену через промежуточный токен WETH"""
+        """Получает цену через WETH (с кэшем). Оставлено для совместимости, использует общую логику."""
         if not self.check_connection():
             return 0
-        
-        router = self.dex_contracts[dex_id]["router"]
+
         token_in_addr = TOKENS[token_in]
         weth_addr = TOKENS["WETH"]
         token_out_addr = TOKENS[token_out]
         decimals_in = self.get_token_decimals(token_in)
         amount_in_wei = int(amount_in * (10 ** decimals_in))
         path = [token_in_addr, weth_addr, token_out_addr]
-        
+
         try:
-            amounts_out = router.functions.getAmountsOut(amount_in_wei, path).call()
+            amounts_out = self._get_amounts_out_cached(dex_id, amount_in_wei, path)
             if amounts_out and len(amounts_out) >= 3:
                 decimals_out = self.get_token_decimals(token_out)
-                return amounts_out[2] / (10 ** decimals_out)
+                return amounts_out[-1] / (10 ** decimals_out)
             return 0
         except Exception as e:
             logging.error(f"Ошибка получения цены через WETH: {str(e)}")
             return 0
 
+    # ======================== ОЦЕНКА ГАЗА И СИМУЛЯЦИЯ ========================
+    def get_native_token_price_usd(self):
+        """Получает цену MATIC в USD с кэшем на 60 секунд."""
+        cached = self._cache_get("native_usd", ("MATIC_USD",))
+        if cached is not None:
+            return cached
+        try:
+            resp = requests.get(
+                "https://api.coingecko.com/api/v3/simple/price",
+                params={"ids": "polygon-pos", "vs_currencies": "usd"},
+                timeout=5
+            )
+            if resp.status_code == 200:
+                price = float(resp.json().get("polygon-pos", {}).get("usd", 0.7))
+                self._cache_set("native_usd", ("MATIC_USD",), price, ttl_seconds=60)
+                return price
+        except Exception:
+            pass
+        # Фолбэк значение
+        price = 0.7
+        self._cache_set("native_usd", ("MATIC_USD",), price, ttl_seconds=60)
+        return price
+
+    def estimate_gas_cost(self):
+        """Оценивает стоимость газа для цикла (approve + 2 свопа) в USD."""
+        try:
+            gwei = self.get_gas_price()
+        except Exception:
+            gwei = 50
+        # Приблизительные лимиты газа
+        APPROVE_GAS = 70000
+        SWAP_GAS = 180000
+        total_gas = APPROVE_GAS + 2 * SWAP_GAS
+        matic_price_usd = self.get_native_token_price_usd()
+        # 1 gwei = 1e-9 ETH/MATIC; стоимость = gas * gwei * 1e-9 * matic_usd
+        cost_usd = total_gas * gwei * 1e-9 * matic_price_usd
+        return cost_usd
+
+    def simulate_arbitrage_cycle(self, base_token, quote_token, buy_dex, sell_dex, amount_in_quote):
+        """Симулирует цикл: купить base за quote на buy_dex, продать base за quote на sell_dex.
+        Возвращает словарь с деталями и прибылями (в quote).
+        """
+        # Шаг 1: quote -> base на buy_dex
+        base_bought = self.get_dex_price(buy_dex, quote_token, base_token, amount_in_quote)
+        if base_bought <= 0:
+            return None
+        # Шаг 2: base -> quote на sell_dex
+        quote_received = self.get_dex_price(sell_dex, base_token, quote_token, base_bought)
+        if quote_received <= 0:
+            return None
+
+        gross_profit_quote = quote_received - amount_in_quote
+        gross_profit_percent = (gross_profit_quote / amount_in_quote) * 100
+        gas_cost_usd = self.estimate_gas_cost()
+        quote_price_usd = self.get_token_price(quote_token)
+        gas_cost_in_quote = gas_cost_usd / max(quote_price_usd, 1e-9)
+        net_profit_quote = gross_profit_quote - gas_cost_in_quote
+        net_profit_percent = (net_profit_quote / amount_in_quote) * 100
+
+        return {
+            "base_token": base_token,
+            "quote_token": quote_token,
+            "buy_dex": buy_dex,
+            "sell_dex": sell_dex,
+            "amount_in_quote": amount_in_quote,
+            "base_bought": base_bought,
+            "quote_received": quote_received,
+            "gross_profit_quote": gross_profit_quote,
+            "gross_profit_percent": gross_profit_percent,
+            "gas_cost_usd": gas_cost_usd,
+            "net_profit_quote": net_profit_quote,
+            "net_profit_percent": net_profit_percent,
+        }
+
     def find_arbitrage_opportunities(self):
-        """Ищет арбитражные возможности по всем парам и DEX"""
+        """Ищет арбитражные возможности: сравнение цен одного и того же актива на разных DEX.
+        Для пары (quote/base) ищем: купить base за quote на DEX_A и продать base за quote на DEX_B.
+        Возвращает список возможностей с учетом газа.
+        """
         if not self.check_connection():
             return []
         
         opportunities = []
-        base_amount = 100  # Базовая сумма для расчета
-        
-        for tokenA, tokenB in ARB_PAIRS:
+
+        # Определяем параллельный пул
+        dex_ids = list(DEX_CONFIG.keys())
+
+        def choose_sample_amount_usd(token_quote, token_base):
+            # Простая эвристика: stable/stable -> 1000 USD, иначе 50 USD
+            stables = {"USDT", "USDC", "DAI"}
+            if token_quote in stables and token_base in stables:
+                return 1000.0
+            return 50.0
+
+        for quote_token, base_token in ARB_PAIRS:
             if DEBUG_MODE:
-                logging.info(f"Проверка пары: {tokenA}/{tokenB}")
-            
-            # Получаем все комбинации DEX
-            dex_ids = list(DEX_CONFIG.keys())
-            
-            for buy_dex in dex_ids:
-                for sell_dex in dex_ids:
-                    if buy_dex == sell_dex:
-                        continue
-                    
-                    if DEBUG_MODE:
-                        logging.info(f"  Комбинация: купить на {buy_dex}, продать на {sell_dex}")
-                    
-                    # Получаем цену покупки
-                    buy_price = self.get_dex_price(buy_dex, tokenA, tokenB, base_amount)
-                    if buy_price <= 0:
+                logging.info(f"Проверка пары (quote/base): {quote_token}/{base_token}")
+
+            # Подготовим входную сумму в quote токене
+            sample_usd = choose_sample_amount_usd(quote_token, base_token)
+            quote_price_usd = self.get_token_price(quote_token)
+            amount_in_quote = sample_usd / max(quote_price_usd, 1e-9)
+
+            # Предвалидация: есть ли хотя бы один прямой или через WETH маршрут для покупки и продажи
+            available_buy = []
+            for dex in dex_ids:
+                if self.check_pool_exists(dex, quote_token, base_token) or (
+                    quote_token != "WETH" and base_token != "WETH" and self.check_pool_exists(dex, quote_token, "WETH") and self.check_pool_exists(dex, "WETH", base_token)
+                ):
+                    available_buy.append(dex)
+            if len(available_buy) < 1:
+                if DEBUG_MODE:
+                    logging.info("  Нет валидных маршрутов для покупки")
+                continue
+
+            # Сначала в параллели получим, сколько base мы купим на каждом DEX за amount_in_quote
+            base_bought_per_dex = {}
+            with ThreadPoolExecutor(max_workers=len(dex_ids)) as executor:
+                futures = {
+                    executor.submit(self.get_dex_price, dex, quote_token, base_token, amount_in_quote): dex
+                    for dex in dex_ids
+                }
+                for fut in as_completed(futures):
+                    dex = futures[fut]
+                    try:
+                        base_bought = fut.result()
+                        base_bought_per_dex[dex] = base_bought
+                    except Exception as e:
+                        base_bought_per_dex[dex] = 0
+
+            # Для каждого buy_dex, параллельно оценим продажу на всех sell_dex
+            for buy_dex, base_bought in base_bought_per_dex.items():
+                if base_bought <= 0:
+                    continue
+                with ThreadPoolExecutor(max_workers=len(dex_ids)) as executor:
+                    futures = {
+                        executor.submit(self.get_dex_price, dex, base_token, quote_token, base_bought): dex
+                        for dex in dex_ids if dex != buy_dex
+                    }
+                    for fut in as_completed(futures):
+                        sell_dex = futures[fut]
+                        try:
+                            quote_received = fut.result()
+                        except Exception:
+                            quote_received = 0
+                        if quote_received <= 0:
+                            continue
+
+                        gross_profit_quote = quote_received - amount_in_quote
+                        gross_profit_percent = (gross_profit_quote / amount_in_quote) * 100
+                        gas_cost_usd = self.estimate_gas_cost()
+                        gas_cost_in_quote = gas_cost_usd / max(quote_price_usd, 1e-9)
+                        net_profit_quote = gross_profit_quote - gas_cost_in_quote
+                        net_profit_percent = (net_profit_quote / amount_in_quote) * 100
+
                         if DEBUG_MODE:
-                            logging.info(f"    Не удалось получить цену покупки")
-                        continue
-                    
-                    # Получаем цену продажи
-                    sell_price = self.get_dex_price(sell_dex, tokenB, tokenA, buy_price)
-                    if sell_price <= 0:
-                        if DEBUG_MODE:
-                            logging.info(f"    Не удалось получить цену продажи")
-                        continue
-                    
-                    # Рассчитываем прибыль
-                    profit = sell_price - base_amount
-                    profit_percent = (profit / base_amount) * 100
-                    
-                    if DEBUG_MODE:
-                        logging.info(f"    Результат: прибыль {profit_percent:.4f}%")
-                    
-                    # Фильтрация нереалистичной прибыли
-                    if abs(profit_percent) > MAX_REASONABLE_PROFIT:
-                        if DEBUG_MODE:
-                            logging.info(f"    Нереалистичная прибыль, пропускаем")
-                        continue
-                    
-                    # Проверяем минимальную прибыль
-                    if profit_percent >= MIN_PROFIT_PERCENT:
+                            logging.info(
+                                f"  {quote_token}/{base_token} | buy {buy_dex} -> sell {sell_dex} | in: {amount_in_quote:.6f} {quote_token} | "
+                                f"base: {base_bought:.6f} {base_token} | out: {quote_received:.6f} {quote_token} | "
+                                f"gross%: {gross_profit_percent:.4f} | gas$: {gas_cost_usd:.4f} | net%: {net_profit_percent:.4f}"
+                            )
+
+                        # Отсеиваем аномалии и неприбыльные
+                        if abs(gross_profit_percent) > MAX_REASONABLE_PROFIT:
+                            continue
+                        if net_profit_percent < max(MIN_PROFIT_PERCENT, 0):
+                            continue
+
                         opportunity = {
-                            "pair": (tokenA, tokenB),
+                            "pair": (quote_token, base_token),
+                            "quote_token": quote_token,
+                            "base_token": base_token,
                             "buy_dex": buy_dex,
                             "sell_dex": sell_dex,
-                            "profit_percent": profit_percent,
-                            "buy_price": buy_price,
-                            "sell_price": sell_price,
-                            "amount_in": base_amount
+                            "amount_in": amount_in_quote,  # совместимость
+                            "amount_in_quote": amount_in_quote,
+                            "expected_base_bought": base_bought,
+                            "expected_quote_out": quote_received,
+                            "profit_percent": net_profit_percent,  # совместимость
+                            "net_profit_percent": net_profit_percent,
+                            "gross_profit_percent": gross_profit_percent,
+                            "gas_cost_usd": gas_cost_usd,
                         }
                         opportunities.append(opportunity)
-                        logging.info(f"Найдена возможность: {profit_percent:.4f}% для {tokenA}/{tokenB}")
-        
-        # Сортируем по убыванию прибыли
-        return sorted(opportunities, key=lambda x: x["profit_percent"], reverse=True)
+
+        # Сортируем по убыванию чистой прибыли
+        return sorted(opportunities, key=lambda x: x.get("net_profit_percent", x.get("profit_percent", 0)), reverse=True)
 
     def check_allowance(self, token_symbol, dex_id):
         """Проверяет разрешение на расход токена"""
@@ -621,64 +838,69 @@ class ArbitrageBot:
             return None, 0
 
     def execute_arbitrage(self, opportunity):
-        """Выполняет арбитражную сделку"""
-        tokenA, tokenB = opportunity["pair"]
+        """Выполняет арбитражную сделку с корректной последовательностью (quote -> base -> quote)."""
+        quote_token = opportunity.get("quote_token", opportunity["pair"][0])
+        base_token = opportunity.get("base_token", opportunity["pair"][1])
         buy_dex = opportunity["buy_dex"]
         sell_dex = opportunity["sell_dex"]
-        
-        # Рассчитываем доступную сумму для торговли
-        balance = self.get_token_balance(tokenA, WALLET_ADDRESS)
-        token_price = self.get_token_price(tokenA)
-        max_trade = MAX_TRADE_SIZE_USD / token_price
-        
-        amount_in = min(balance, max_trade, opportunity["amount_in"])
-        
-        if amount_in < MIN_BALANCE:
-            error_msg = f"Недостаточный баланс {tokenA}: {balance:.6f} < {MIN_BALANCE}"
+
+        # Рассчитываем доступную сумму для торговли в quote токене
+        balance = self.get_token_balance(quote_token, WALLET_ADDRESS)
+        token_price = self.get_token_price(quote_token)
+        max_trade = MAX_TRADE_SIZE_USD / max(token_price, 1e-9)
+
+        amount_in_quote = min(balance, max_trade, opportunity.get("amount_in_quote", opportunity.get("amount_in", 0)))
+
+        if amount_in_quote < MIN_BALANCE:
+            error_msg = f"Недостаточный баланс {quote_token}: {balance:.6f} < {MIN_BALANCE}"
             logging.error(error_msg)
             return False
-        
-        logging.info(f"Начало арбитража: {amount_in:.6f} {tokenA}")
-        
-        # Шаг 1: Покупаем tokenB
-        tx_buy, amount_bought = self.execute_swap(
+
+        logging.info(f"Начало арбитража: {amount_in_quote:.6f} {quote_token}")
+
+        # Шаг 1: Покупаем base за quote на buy_dex
+        tx_buy, base_bought = self.execute_swap(
             dex_id=buy_dex,
-            token_in=tokenA,
-            token_out=tokenB,
-            amount_in=amount_in
+            token_in=quote_token,
+            token_out=base_token,
+            amount_in=amount_in_quote
         )
-        
-        if not tx_buy or amount_bought <= 0:
+
+        if not tx_buy or base_bought <= 0:
             logging.error("Ошибка покупки, отмена арбитража")
             return False
-        
+
         time.sleep(3)  # Пауза между сделками
-        
-        # Шаг 2: Продаем tokenB
-        tx_sell, amount_sold = self.execute_swap(
+
+        # Шаг 2: Продаем base за quote на sell_dex
+        tx_sell, quote_received = self.execute_swap(
             dex_id=sell_dex,
-            token_in=tokenB,
-            token_out=tokenA,
-            amount_in=amount_bought
+            token_in=base_token,
+            token_out=quote_token,
+            amount_in=base_bought
         )
-        
-        if not tx_sell or amount_sold <= 0:
+
+        if not tx_sell or quote_received <= 0:
             logging.error("Ошибка продажи")
             return False
-        
-        # Рассчитываем прибыль
-        profit = amount_sold - amount_in
-        profit_percent = (profit / amount_in) * 100
-        
+
+        # Рассчитываем прибыль в quote
+        gross_profit_quote = quote_received - amount_in_quote
+        gas_cost_usd = self.estimate_gas_cost()
+        gas_cost_in_quote = gas_cost_usd / max(token_price, 1e-9)
+        net_profit_quote = gross_profit_quote - gas_cost_in_quote
+        net_profit_percent = (net_profit_quote / amount_in_quote) * 100
+
         # Отчет о сделке
         report = (
             f"✅ Арбитраж завершен\n"
-            f"Пара: {tokenA}/{tokenB}\n"
-            f"Прибыль: {profit:.6f} {tokenA} ({profit_percent:.4f}%)\n"
-            f"Покупка: {amount_in:.6f} {tokenA} -> {amount_bought:.6f} {tokenB} на {buy_dex}\n"
-            f"Продажа: {amount_bought:.6f} {tokenB} -> {amount_sold:.6f} {tokenA} на {sell_dex}"
+            f"Пара (quote/base): {quote_token}/{base_token}\n"
+            f"Чистая прибыль: {net_profit_quote:.6f} {quote_token} ({net_profit_percent:.4f}%)\n"
+            f"Покупка: {amount_in_quote:.6f} {quote_token} -> {base_bought:.6f} {base_token} на {buy_dex}\n"
+            f"Продажа: {base_bought:.6f} {base_token} -> {quote_received:.6f} {quote_token} на {sell_dex}\n"
+            f"Оценка газа: ${gas_cost_usd:.4f}"
         )
-        
+
         logging.info(report)
         self.send_telegram_message(report)
         return True
