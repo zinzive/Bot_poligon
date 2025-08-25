@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 import requests
 import json
 import math
+from typing import List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Исправление кодировки для Windows
@@ -34,12 +35,57 @@ load_dotenv()
 # КОНФИГУРАЦИЯ - НАСТРОЙТЕ ЭТИ ПАРАМЕТРЫ ДЛЯ ОПТИМАЛЬНОЙ РАБОТЫ
 # ======================================================================
 
-# Обновленный список RPC-серверов
-RPC_URLS = [
+# Обновленный список RPC-серверов (можно переопределить через переменную окружения RPC_URLS)
+DEFAULT_RPC_URLS = [
     "https://polygon.llamarpc.com",
     "https://polygon.rpc.blxrbdn.com",
     "https://polygon-mainnet.public.blastapi.io",
-    "https://polygon.blockpi.network/v1/rpc/public"
+    "https://polygon.blockpi.network/v1/rpc/public",
+    "https://rpc.ankr.com/polygon",
+    "https://polygon-rpc.com",
+]
+
+def parse_env_rpc_urls() -> List[str]:
+    env_val = os.getenv("RPC_URLS", "").strip()
+    if not env_val:
+        return DEFAULT_RPC_URLS
+    # поддержка разделения запятой или пробелами/переносами
+    parts = [p.strip() for p in env_val.replace("\n", ",").replace(" ", ",").split(",") if p.strip()]
+    # Уникальные с сохранением порядка
+    seen = set()
+    result = []
+    for p in parts:
+        if p not in seen:
+            seen.add(p)
+            result.append(p)
+    return result or DEFAULT_RPC_URLS
+
+RPC_URLS = parse_env_rpc_urls()
+# ======================================================================
+# ОСНОВНЫЕ ФУНКЦИИ БОТА
+# ======================================================================
+
+# Минимальные запасные ABI (используются при недоступности файлов или внешних источников)
+BACKUP_ERC20_ABI = [
+    {"constant": True, "inputs": [], "name": "decimals", "outputs": [{"name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"},
+    {"constant": True, "inputs": [{"name": "owner", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+    {"constant": True, "inputs": [{"name": "owner", "type": "address"}, {"name": "spender", "type": "address"}], "name": "allowance", "outputs": [{"name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+    {"constant": False, "inputs": [{"name": "spender", "type": "address"}, {"name": "value", "type": "uint256"}], "name": "approve", "outputs": [{"name": "", "type": "bool"}], "stateMutability": "nonpayable", "type": "function"},
+]
+
+BACKUP_ROUTER_ABI = [
+    {"inputs": [{"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "address[]", "name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "view", "type": "function"},
+    {"inputs": [
+        {"internalType": "uint256", "name": "amountIn", "type": "uint256"},
+        {"internalType": "uint256", "name": "amountOutMin", "type": "uint256"},
+        {"internalType": "address[]", "name": "path", "type": "address[]"},
+        {"internalType": "address", "name": "to", "type": "address"},
+        {"internalType": "uint256", "name": "deadline", "type": "uint256"}
+    ], "name": "swapExactTokensForTokens", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "nonpayable", "type": "function"},
+]
+
+BACKUP_FACTORY_ABI = [
+    {"constant": True, "inputs": [{"name": "tokenA", "type": "address"}, {"name": "tokenB", "type": "address"}], "name": "getPair", "outputs": [{"name": "pair", "type": "address"}], "payable": False, "stateMutability": "view", "type": "function"},
 ]
 
 # Адреса токенов для Polygon
@@ -116,12 +162,17 @@ WALLET_ADDRESS = os.getenv('WALLET_ADDRESS')
 
 class ArbitrageBot:
     def __init__(self):
+        # Инициализация структуры здоровья RPC до любого подключения
+        self.rpc_urls = list(RPC_URLS)
+        self.rpc_health = {url: {"success": 0, "fail": 0, "latency_ms": 0.0} for url in self.rpc_urls}
+        self.rpc_ban_until = {url: 0.0 for url in self.rpc_urls}  # временные исключения (timestamp)
+        self.rpc_ban_cooldown_sec = float(os.getenv("RPC_EXCLUDE_COOLDOWN_SEC", "120"))
+
         self.w3 = self.init_web3()
         self.token_decimals = {}
         self.last_rpc_switch = 0
         self.rpc_switch_interval = 300  # 5 минут между переключениями RPC
         self.token_prices = {}  # Кэш цен токенов
-        self.rpc_health = {url: {"success": 0, "fail": 0, "latency_ms": 0.0} for url in RPC_URLS}
         self._ttl_caches = {
             "pair": {},            # (dex, tokenA, tokenB) -> (address, exp)
             "amounts_out": {},     # (dex, path_tuple, amount_in_wei) -> (amounts, exp)
@@ -148,13 +199,55 @@ class ArbitrageBot:
             }
 
     def load_abi(self, filename):
-        """Загружает ABI из файла"""
+        """Загружает ABI: локальный файл -> переменная окружения JSON -> URL -> встроенный запасной."""
+        # 1) Локальный файл
         try:
             with open(filename) as f:
-                return json.load(f)
-        except Exception as e:
-            logging.error(f"Ошибка загрузки {filename}: {str(e)}")
-            return []
+                abi = json.load(f)
+                logging.info(f"ABI загружен из файла {filename}")
+                return abi
+        except Exception as e_file:
+            logging.warning(f"Не удалось загрузить ABI из {filename}: {type(e_file).__name__}: {str(e_file)}")
+
+        # 2) Переменная окружения с JSON
+        env_key_json = filename.upper().replace('.', '_') + "_JSON"
+        abi_json = os.getenv(env_key_json)
+        if abi_json:
+            try:
+                abi = json.loads(abi_json)
+                logging.info(f"ABI загружен из переменной окружения {env_key_json}")
+                return abi
+            except Exception as e_env_json:
+                logging.warning(f"Некорректный JSON в {env_key_json}: {type(e_env_json).__name__}: {str(e_env_json)}")
+
+        # 3) Переменная окружения с URL
+        env_key_url = filename.upper().replace('.', '_') + "_URL"
+        abi_url = os.getenv(env_key_url)
+        if abi_url:
+            try:
+                resp = requests.get(abi_url, timeout=10)
+                if resp.status_code == 200:
+                    abi = resp.json()
+                    logging.info(f"ABI загружен из URL {abi_url}")
+                    return abi
+                else:
+                    logging.warning(f"Ошибка загрузки ABI с {abi_url}: {resp.status_code}")
+            except Exception as e_url:
+                logging.warning(f"Не удалось загрузить ABI с {abi_url}: {type(e_url).__name__}: {str(e_url)}")
+
+        # 4) Встроенный запасной ABI
+        key = filename.split('.')[0].lower()
+        if key == 'erc20':
+            logging.info("Используется встроенный запасной ERC20 ABI")
+            return BACKUP_ERC20_ABI
+        if key == 'router':
+            logging.info("Используется встроенный запасной Router ABI")
+            return BACKUP_ROUTER_ABI
+        if key == 'factory':
+            logging.info("Используется встроенный запасной Factory ABI")
+            return BACKUP_FACTORY_ABI
+        logging.error(f"Не удалось получить ABI для {filename}")
+        return []
 
     def check_abi_loaded(self):
         """Проверяет успешность загрузки ABI файлов"""
@@ -183,24 +276,38 @@ class ArbitrageBot:
             sys.exit(1)
 
     def init_web3(self):
-        """Инициализирует соединение с блокчейном"""
-        for url in RPC_URLS:
+        """Инициализирует соединение с блокчейном с расширенной обработкой ошибок и резервами"""
+        # сортируем кандидаты с учетом банов и исторического качества
+        def score(url):
+            h = self.rpc_health.get(url, {"success": 0, "fail": 0, "latency_ms": 999999})
+            # штраф за бан
+            banned = time.time() < self.rpc_ban_until.get(url, 0.0)
+            ban_penalty = -1000 if banned else 0
+            return (h.get("success", 0) - h.get("fail", 0)) - (h.get("latency_ms", 999999) / 1000.0) + ban_penalty
+
+        candidates = sorted(self.rpc_urls, key=lambda u: score(u), reverse=True)
+
+        last_error = None
+        for url in candidates:
+            if time.time() < self.rpc_ban_until.get(url, 0.0):
+                continue
             try:
                 start = time.time()
                 w3 = Web3(Web3.HTTPProvider(url, request_kwargs={'timeout': 60}))
-                if w3.is_connected():
-                    block = w3.eth.block_number
-                    latency_ms = (time.time() - start) * 1000
-                    self.rpc_health[url]["latency_ms"] = latency_ms
-                    self.rpc_health[url]["success"] += 1
-                    logging.info(f"Успешное подключение к Polygon через {url} (Блок #{block}, {latency_ms:.0f} мс)")
-                    return w3
-                else:
-                    logging.warning(f"Не удалось подключиться к {url}")
+                # Проверка доступности простым вызовом
+                block_num = self.rpc_call(lambda: w3.eth.block_number, on_error_log_prefix=f"Ошибка eth_blockNumber на {url}")
+                latency_ms = (time.time() - start) * 1000
+                self.rpc_health[url]["latency_ms"] = latency_ms
+                self.rpc_health[url]["success"] += 1
+                logging.info(f"Успешное подключение к Polygon через {url} (Блок #{block_num}, {latency_ms:.0f} мс)")
+                return w3
             except Exception as e:
-                logging.warning(f"Ошибка подключения к {url}: {str(e)}")
-        
-        raise ConnectionError("Не удалось подключиться ни к одному Polygon RPC")
+                last_error = e
+                self.rpc_health[url]["fail"] += 1
+                self.rpc_ban_until[url] = time.time() + self.rpc_ban_cooldown_sec
+                logging.warning(f"Ошибка подключения к {url}: {type(e).__name__}: {str(e)}. Временный бан {int(self.rpc_ban_cooldown_sec)}с")
+
+        raise ConnectionError(f"Не удалось подключиться ни к одному Polygon RPC. Последняя ошибка: {type(last_error).__name__ if last_error else 'Unknown'}")
 
     def switch_rpc(self):
         """Переключает на следующий доступный RPC"""
@@ -211,32 +318,35 @@ class ArbitrageBot:
         self.last_rpc_switch = current_time
         
         current_url = self.w3.provider.endpoint_uri
-        current_index = RPC_URLS.index(current_url) if current_url in RPC_URLS else -1
-        next_index = (current_index + 1) % len(RPC_URLS)
+        current_index = self.rpc_urls.index(current_url) if current_url in self.rpc_urls else -1
+        next_index = (current_index + 1) % len(self.rpc_urls)
         
-        # Отсортируем RPC по качеству (меньше латентность, больше успехов)
+        # Отсортируем RPC по качеству (меньше латентность, больше успехов) и исключаем временно забаненные
         scored = []
-        for i in range(len(RPC_URLS)):
-            url = RPC_URLS[(next_index + i) % len(RPC_URLS)]
+        for i in range(len(self.rpc_urls)):
+            url = self.rpc_urls[(next_index + i) % len(self.rpc_urls)]
+            if time.time() < self.rpc_ban_until.get(url, 0.0):
+                continue
             h = self.rpc_health.get(url, {"success": 0, "fail": 0, "latency_ms": 999999})
-            score = (h["success"] - h["fail"]) - (h["latency_ms"] / 1000.0)
-            scored.append((score, url))
+            score_val = (h["success"] - h["fail"]) - (h["latency_ms"] / 1000.0)
+            scored.append((score_val, url))
         scored.sort(reverse=True)
 
         for _, url in scored:
             try:
                 start = time.time()
                 self.w3 = Web3(Web3.HTTPProvider(url, request_kwargs={'timeout': 60}))
-                if self.w3.is_connected():
-                    block = self.w3.eth.block_number
-                    latency_ms = (time.time() - start) * 1000
-                    self.rpc_health[url]["latency_ms"] = latency_ms
-                    self.rpc_health[url]["success"] += 1
-                    logging.info(f"Переключились на RPC: {url} (Блок #{block}, {latency_ms:.0f} мс)")
-                    return True
+                # Проверка доступности вызовом
+                block = self.rpc_call(lambda: self.w3.eth.block_number, on_error_log_prefix=f"Ошибка eth_blockNumber на {url}")
+                latency_ms = (time.time() - start) * 1000
+                self.rpc_health[url]["latency_ms"] = latency_ms
+                self.rpc_health[url]["success"] += 1
+                logging.info(f"Переключились на RPC: {url} (Блок #{block}, {latency_ms:.0f} мс)")
+                return True
             except Exception as e:
                 self.rpc_health[url]["fail"] += 1
-                logging.warning(f"Ошибка при переключении на {url}: {str(e)}")
+                self.rpc_ban_until[url] = time.time() + self.rpc_ban_cooldown_sec
+                logging.warning(f"Ошибка при переключении на {url}: {type(e).__name__}: {str(e)}. Временный бан {int(self.rpc_ban_cooldown_sec)}с")
         
         logging.error("Не удалось переключиться ни на один RPC")
         return False
