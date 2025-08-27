@@ -34,13 +34,26 @@ load_dotenv()
 # КОНФИГУРАЦИЯ - НАСТРОЙТЕ ЭТИ ПАРАМЕТРЫ ДЛЯ ОПТИМАЛЬНОЙ РАБОТЫ
 # ======================================================================
 
-# Обновленный список RPC-серверов
-RPC_URLS = [
+# Обновленный список RPC-серверов с поддержкой ENV-переменных
+# POLYGON_RPC_URLS: строка со списком RPC, разделённых запятой
+# При отсутствии ENV используются значения по умолчанию (включая резервные RPC)
+DEFAULT_RPC_URLS = [
     "https://polygon.llamarpc.com",
     "https://polygon.rpc.blxrbdn.com",
     "https://polygon-mainnet.public.blastapi.io",
-    "https://polygon.blockpi.network/v1/rpc/public"
+    "https://polygon.blockpi.network/v1/rpc/public",
+    "https://rpc.ankr.com/polygon",
+    "https://polygon-rpc.com"
 ]
+
+def _parse_env_rpc_urls():
+    value = os.getenv('POLYGON_RPC_URLS', '')
+    if not value:
+        return []
+    urls = [u.strip() for u in value.split(',') if u.strip()]
+    return urls
+
+RPC_URLS = _parse_env_rpc_urls() or DEFAULT_RPC_URLS
 
 # Адреса токенов для Polygon
 TOKENS = {
@@ -102,6 +115,38 @@ SLIPPAGE = 0.5  # Проскальзывание (%)
 TEST_MODE = False # Режим тестирования (без реальных сделок)
 DEBUG_MODE = True  # Режим отладки (подробные логи)
 
+# Дополнительные настройки RPC через ENV
+RPC_CONNECT_TIMEOUT_SEC = int(os.getenv('RPC_CONNECT_TIMEOUT_SEC', '60'))
+RPC_MAX_RETRIES = int(os.getenv('RPC_MAX_RETRIES', '2'))
+RPC_RETRY_BACKOFF_SEC = float(os.getenv('RPC_RETRY_BACKOFF_SEC', '0.5'))
+RPC_RETRY_BACKOFF_FACTOR = float(os.getenv('RPC_RETRY_BACKOFF_FACTOR', '2.0'))
+RPC_BAN_SECONDS = int(os.getenv('RPC_BAN_SECONDS', '300'))  # временное исключение проблемных RPC
+RPC_FAILS_TO_BAN = int(os.getenv('RPC_FAILS_TO_BAN', '2'))
+RPC_SWITCH_INTERVAL_SEC = int(os.getenv('RPC_SWITCH_INTERVAL_SEC', '300'))
+
+# Опциональный ключ для загрузки ABI из Polygonscan
+POLYGONSCAN_API_KEY = os.getenv('POLYGONSCAN_API_KEY')
+
+# ============================= BUILT-IN ABIs =============================
+# Минимальные ABI для используемых функций (резерв на случай отсутствия файлов)
+BUILTIN_ERC20_ABI = [
+    {"constant": True, "inputs": [], "name": "decimals", "outputs": [{"name": "", "type": "uint8"}], "payable": False, "stateMutability": "view", "type": "function"},
+    {"constant": True, "inputs": [{"name": "owner", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "", "type": "uint256"}], "payable": False, "stateMutability": "view", "type": "function"},
+    {"constant": True, "inputs": [{"name": "owner", "type": "address"}, {"name": "spender", "type": "address"}], "name": "allowance", "outputs": [{"name": "", "type": "uint256"}], "payable": False, "stateMutability": "view", "type": "function"},
+    {"constant": False, "inputs": [{"name": "spender", "type": "address"}, {"name": "value", "type": "uint256"}], "name": "approve", "outputs": [{"name": "", "type": "bool"}], "payable": False, "stateMutability": "nonpayable", "type": "function"}
+]
+
+# UniswapV2-подобный Router (Quickswap/Sushiswap)
+BUILTIN_UNISWAPV2_ROUTER_ABI = [
+    {"constant": True, "inputs": [{"name": "amountIn", "type": "uint256"}, {"name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"name": "amounts", "type": "uint256[]"}], "payable": False, "stateMutability": "view", "type": "function"},
+    {"constant": False, "inputs": [{"name": "amountIn", "type": "uint256"}, {"name": "amountOutMin", "type": "uint256"}, {"name": "path", "type": "address[]"}, {"name": "to", "type": "address"}, {"name": "deadline", "type": "uint256"}], "name": "swapExactTokensForTokens", "outputs": [{"name": "amounts", "type": "uint256[]"}], "payable": False, "stateMutability": "nonpayable", "type": "function"}
+]
+
+# UniswapV2 Factory
+BUILTIN_UNISWAPV2_FACTORY_ABI = [
+    {"constant": True, "inputs": [{"name": "tokenA", "type": "address"}, {"name": "tokenB", "type": "address"}], "name": "getPair", "outputs": [{"name": "pair", "type": "address"}], "payable": False, "stateMutability": "view", "type": "function"}
+]
+
 # Telegram настройки
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
@@ -116,22 +161,27 @@ WALLET_ADDRESS = os.getenv('WALLET_ADDRESS')
 
 class ArbitrageBot:
     def __init__(self):
-        self.w3 = self.init_web3()
-        self.token_decimals = {}
+        # Инициализируем метрики RPC и конфиг до любых подключений
+        self.rpc_urls = list(RPC_URLS)
+        self.rpc_switch_interval = RPC_SWITCH_INTERVAL_SEC
         self.last_rpc_switch = 0
-        self.rpc_switch_interval = 300  # 5 минут между переключениями RPC
+        self.rpc_health = {url: {"success": 0, "fail": 0, "latency_ms": 0.0, "banned_until": 0, "last_error": ""} for url in self.rpc_urls}
+        self.token_decimals = {}
         self.token_prices = {}  # Кэш цен токенов
-        self.rpc_health = {url: {"success": 0, "fail": 0, "latency_ms": 0.0} for url in RPC_URLS}
+        # Устанавливаем соединение c учётом приоритизации/ретраев
+        self.w3 = self.init_web3()
         self._ttl_caches = {
             "pair": {},            # (dex, tokenA, tokenB) -> (address, exp)
             "amounts_out": {},     # (dex, path_tuple, amount_in_wei) -> (amounts, exp)
             "native_usd": {},      # ("MATIC_USD",) -> (price_usd, exp)
         }
         
-        # Загрузка ABI из файлов
-        self.erc20_abi = self.load_abi('erc20.abi')
-        self.router_abi = self.load_abi('router.abi')
-        self.factory_abi = self.load_abi('factory.abi')
+        # Загрузка ABI из нескольких источников с резервными вариантами
+        factory_example_addr = DEX_CONFIG["QUICKSWAP"]["FACTORY_ADDRESS"]
+        router_example_addr = DEX_CONFIG["QUICKSWAP"]["ROUTER_ADDRESS"]
+        self.erc20_abi = self.resolve_abi(name='ERC20', filename='erc20.abi', fallback=BUILTIN_ERC20_ABI)
+        self.router_abi = self.resolve_abi(name='UniswapV2Router', filename='router.abi', fallback=BUILTIN_UNISWAPV2_ROUTER_ABI, address=router_example_addr)
+        self.factory_abi = self.resolve_abi(name='UniswapV2Factory', filename='factory.abi', fallback=BUILTIN_UNISWAPV2_FACTORY_ABI, address=factory_example_addr)
         
         # Инициализация контрактов
         self.dex_contracts = {}
@@ -147,14 +197,48 @@ class ArbitrageBot:
                 )
             }
 
-    def load_abi(self, filename):
-        """Загружает ABI из файла"""
+    def _load_abi_from_file(self, filename):
+        """Загружает ABI из локального файла"""
         try:
             with open(filename) as f:
                 return json.load(f)
         except Exception as e:
-            logging.error(f"Ошибка загрузки {filename}: {str(e)}")
+            logging.warning(f"Не удалось загрузить ABI из файла {filename}: {str(e)}")
             return []
+
+    def _load_abi_from_polygonscan(self, address):
+        """Пытается загрузить ABI с Polygonscan, если задан POLYGONSCAN_API_KEY"""
+        if not POLYGONSCAN_API_KEY or not address:
+            return []
+        try:
+            resp = requests.get(
+                "https://api.polygonscan.com/api",
+                params={
+                    "module": "contract",
+                    "action": "getabi",
+                    "address": address,
+                    "apikey": POLYGONSCAN_API_KEY
+                },
+                timeout=10
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get('status') == '1' and data.get('result'):
+                    return json.loads(data['result'])
+        except Exception as e:
+            logging.warning(f"Не удалось получить ABI с Polygonscan для {address}: {str(e)}")
+        return []
+
+    def resolve_abi(self, name, filename, fallback, address=None):
+        """Загружает ABI из файла, затем из внешнего источника (если доступен), иначе использует встроенный"""
+        abi = self._load_abi_from_file(filename)
+        if not abi and address:
+            abi = self._load_abi_from_polygonscan(address)
+        if not abi:
+            abi = fallback or []
+        status = "OK" if abi else "EMPTY"
+        logging.info(f"ABI[{name}] загрузка завершена (статус: {status})")
+        return abi
 
     def check_abi_loaded(self):
         """Проверяет успешность загрузки ABI файлов"""
@@ -182,79 +266,124 @@ class ArbitrageBot:
             self.send_telegram_message(f"🚨 {error_msg}")
             sys.exit(1)
 
+    def _now(self):
+        return time.time()
+
+    def _is_banned(self, url):
+        return self.rpc_health.get(url, {}).get("banned_until", 0) > self._now()
+
+    def _ban_rpc(self, url, seconds=None, error_message=""):
+        if seconds is None:
+            seconds = RPC_BAN_SECONDS
+        rec = self.rpc_health.setdefault(url, {"success": 0, "fail": 0, "latency_ms": 0.0, "banned_until": 0, "last_error": ""})
+        rec["banned_until"] = self._now() + max(1, seconds)
+        rec["last_error"] = error_message
+        logging.warning(f"RPC временно исключён: {url} на {seconds}s. Причина: {error_message}")
+
+    def _record_rpc_success(self, url, start_ts):
+        latency_ms = (time.time() - start_ts) * 1000
+        rec = self.rpc_health.setdefault(url, {"success": 0, "fail": 0, "latency_ms": 0.0, "banned_until": 0, "last_error": ""})
+        rec["latency_ms"] = latency_ms
+        rec["success"] += 1
+        rec["last_error"] = ""
+        rec["banned_until"] = 0
+
+    def _record_rpc_failure(self, url, error):
+        rec = self.rpc_health.setdefault(url, {"success": 0, "fail": 0, "latency_ms": 0.0, "banned_until": 0, "last_error": ""})
+        rec["fail"] += 1
+        rec["last_error"] = f"{type(error).__name__}: {str(error)}"
+        if rec["fail"] >= RPC_FAILS_TO_BAN:
+            self._ban_rpc(url, RPC_BAN_SECONDS, rec["last_error"])
+
+    def _score_url(self, url):
+        rec = self.rpc_health.get(url, {"success": 0, "fail": 0, "latency_ms": 999999.0, "banned_until": 0})
+        success = rec.get("success", 0)
+        fail = rec.get("fail", 0)
+        latency_ms = rec.get("latency_ms", 999999.0) or 999999.0
+        reliability = success / max(1, success + fail)
+        score = (reliability * 10.0) - (fail * 0.5) - (latency_ms / 500.0)
+        if self._is_banned(url):
+            score -= 1000.0
+        return score
+
+    def _prioritize_urls(self):
+        urls = [u for u in self.rpc_urls if not self._is_banned(u)]
+        if not urls:
+            return list(self.rpc_urls)
+        return [u for _, u in sorted([(self._score_url(u), u) for u in urls], key=lambda x: x[0], reverse=True)]
+
+    def _probe_rpc(self, url):
+        """Пробует подключиться к RPC и делает простой вызов eth_blockNumber."""
+        start = time.time()
+        w3 = Web3(Web3.HTTPProvider(url, request_kwargs={'timeout': RPC_CONNECT_TIMEOUT_SEC}))
+        if not w3.is_connected():
+            raise ConnectionError("w3.is_connected() == False")
+        # Простой вызов для проверки доступности
+        _ = w3.eth.block_number
+        self._record_rpc_success(url, start)
+        logging.info(f"Успешное подключение к Polygon через {url} (Блок #{_}, {self.rpc_health[url]['latency_ms']:.0f} мс)")
+        return w3
+
     def init_web3(self):
-        """Инициализирует соединение с блокчейном"""
-        for url in RPC_URLS:
-            try:
-                start = time.time()
-                w3 = Web3(Web3.HTTPProvider(url, request_kwargs={'timeout': 60}))
-                if w3.is_connected():
-                    block = w3.eth.block_number
-                    latency_ms = (time.time() - start) * 1000
-                    self.rpc_health[url]["latency_ms"] = latency_ms
-                    self.rpc_health[url]["success"] += 1
-                    logging.info(f"Успешное подключение к Polygon через {url} (Блок #{block}, {latency_ms:.0f} мс)")
-                    return w3
-                else:
-                    logging.warning(f"Не удалось подключиться к {url}")
-            except Exception as e:
-                logging.warning(f"Ошибка подключения к {url}: {str(e)}")
-        
-        raise ConnectionError("Не удалось подключиться ни к одному Polygon RPC")
+        """Инициализирует соединение с блокчейном с ретраями и фолбэками."""
+        attempt_round = 0
+        last_error = None
+        while attempt_round <= RPC_MAX_RETRIES:
+            urls = self._prioritize_urls()
+            for url in urls:
+                if self._is_banned(url):
+                    continue
+                try:
+                    return self._probe_rpc(url)
+                except Exception as e:
+                    last_error = e
+                    self._record_rpc_failure(url, e)
+                    logging.warning(f"Ошибка подключения к {url}: {type(e).__name__}: {str(e)}")
+            if attempt_round < RPC_MAX_RETRIES:
+                time.sleep(RPC_RETRY_BACKOFF_SEC * (RPC_RETRY_BACKOFF_FACTOR ** attempt_round))
+            attempt_round += 1
+        raise ConnectionError(f"Не удалось подключиться ни к одному Polygon RPC. Последняя ошибка: {type(last_error).__name__ if last_error else 'N/A'}: {str(last_error) if last_error else ''}")
 
     def switch_rpc(self):
-        """Переключает на следующий доступный RPC"""
+        """Переключает на наиболее приоритетный доступный RPC с учётом исторической надёжности и скорости."""
         current_time = time.time()
         if current_time - self.last_rpc_switch < self.rpc_switch_interval:
             return False
-            
         self.last_rpc_switch = current_time
         
-        current_url = self.w3.provider.endpoint_uri
-        current_index = RPC_URLS.index(current_url) if current_url in RPC_URLS else -1
-        next_index = (current_index + 1) % len(RPC_URLS)
-        
-        # Отсортируем RPC по качеству (меньше латентность, больше успехов)
-        scored = []
-        for i in range(len(RPC_URLS)):
-            url = RPC_URLS[(next_index + i) % len(RPC_URLS)]
-            h = self.rpc_health.get(url, {"success": 0, "fail": 0, "latency_ms": 999999})
-            score = (h["success"] - h["fail"]) - (h["latency_ms"] / 1000.0)
-            scored.append((score, url))
-        scored.sort(reverse=True)
-
-        for _, url in scored:
+        candidates = self._prioritize_urls()
+        for url in candidates:
+            if self._is_banned(url):
+                continue
             try:
-                start = time.time()
-                self.w3 = Web3(Web3.HTTPProvider(url, request_kwargs={'timeout': 60}))
-                if self.w3.is_connected():
-                    block = self.w3.eth.block_number
-                    latency_ms = (time.time() - start) * 1000
-                    self.rpc_health[url]["latency_ms"] = latency_ms
-                    self.rpc_health[url]["success"] += 1
-                    logging.info(f"Переключились на RPC: {url} (Блок #{block}, {latency_ms:.0f} мс)")
-                    return True
+                w3 = self._probe_rpc(url)
+                self.w3 = w3
+                logging.info(f"Переключились на RPC: {url}")
+                return True
             except Exception as e:
-                self.rpc_health[url]["fail"] += 1
-                logging.warning(f"Ошибка при переключении на {url}: {str(e)}")
-        
+                self._record_rpc_failure(url, e)
+                logging.warning(f"Ошибка при переключении на {url}: {type(e).__name__}: {str(e)}")
         logging.error("Не удалось переключиться ни на один RPC")
         return False
 
     def check_connection(self):
-        """Проверяет подключение к блокчейну"""
+        """Проверяет подключение к блокчейну лёгким вызовом и при необходимости восстанавливает его."""
         try:
-            if self.w3.is_connected():
+            if self.w3 and self.w3.is_connected():
+                _ = self.w3.eth.block_number
                 return True
-        except:
-            pass
-        
-        logging.warning("Потеряно подключение к RPC, пробуем восстановить...")
-        try:
-            self.w3 = self.init_web3()
-            return True
-        except:
-            return self.switch_rpc()
+        except Exception as e:
+            try:
+                url = getattr(self.w3.provider, 'endpoint_uri', 'unknown') if self.w3 else 'unknown'
+                self._record_rpc_failure(url, e)
+            except Exception:
+                pass
+            logging.warning("Потеряно подключение к RPC, пробуем восстановить...")
+            try:
+                self.w3 = self.init_web3()
+                return True
+            except Exception:
+                return self.switch_rpc()
 
     # ======================== УТИЛИТЫ КЭША И RETRY ========================
     def _cache_get(self, cache_name, key):
