@@ -35,12 +35,36 @@ load_dotenv()
 # ======================================================================
 
 # Обновленный список RPC-серверов
-RPC_URLS = [
+DEFAULT_RPC_URLS = [
     "https://polygon.llamarpc.com",
     "https://polygon.rpc.blxrbdn.com",
     "https://polygon-mainnet.public.blastapi.io",
     "https://polygon.blockpi.network/v1/rpc/public"
 ]
+
+def _env_bool(name, default):
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return str(val).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+def _env_float(name, default):
+    try:
+        return float(os.getenv(name, default))
+    except Exception:
+        return float(default)
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, default))
+    except Exception:
+        return int(default)
+
+_rpc_env = os.getenv("RPC_URLS", "").strip()
+if _rpc_env:
+    RPC_URLS = [u.strip() for u in _rpc_env.split(",") if u.strip()]
+else:
+    RPC_URLS = list(DEFAULT_RPC_URLS)
 
 # Адреса токенов для Polygon
 TOKENS = {
@@ -93,14 +117,14 @@ ARB_PAIRS = [
     ("USDT", "MANA")
 ]
 
-MIN_PROFIT_PERCENT = -1  # Минимальная прибыль для сделки (1%)
-MAX_REASONABLE_PROFIT = 10  # Максимальная реалистичная прибыль (фильтр аномалий)
-MAX_TRADE_SIZE_USD = 1  # Максимальный размер сделки в USD
-MIN_BALANCE = 0.1  # Минимальный баланс для работы
-MAX_GAS_GWEI = 150  # Максимальная цена газа для работы
-SLIPPAGE = 0.5  # Проскальзывание (%)
-TEST_MODE = False # Режим тестирования (без реальных сделок)
-DEBUG_MODE = True  # Режим отладки (подробные логи)
+MIN_PROFIT_PERCENT = _env_float('MIN_PROFIT_PERCENT', -1)
+MAX_REASONABLE_PROFIT = _env_float('MAX_REASONABLE_PROFIT', 10)
+MAX_TRADE_SIZE_USD = _env_float('MAX_TRADE_SIZE_USD', 1)
+MIN_BALANCE = _env_float('MIN_BALANCE', 0.1)
+MAX_GAS_GWEI = _env_float('MAX_GAS_GWEI', 150)
+SLIPPAGE = _env_float('SLIPPAGE', 0.5)
+TEST_MODE = _env_bool('TEST_MODE', False)
+DEBUG_MODE = _env_bool('DEBUG_MODE', True)
 
 # Telegram настройки
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
@@ -116,7 +140,7 @@ WALLET_ADDRESS = os.getenv('WALLET_ADDRESS')
 
 class ArbitrageBot:
     def __init__(self):
-        self.w3 = self.init_web3()
+        # ВАЖНО: сначала инициализируем кэши и метрики, затем подключаемся к RPC
         self.token_decimals = {}
         self.last_rpc_switch = 0
         self.rpc_switch_interval = 300  # 5 минут между переключениями RPC
@@ -127,6 +151,9 @@ class ArbitrageBot:
             "amounts_out": {},     # (dex, path_tuple, amount_in_wei) -> (amounts, exp)
             "native_usd": {},      # ("MATIC_USD",) -> (price_usd, exp)
         }
+
+        # После инициализации структур — подключаемся к RPC
+        self.w3 = self.init_web3()
         
         # Загрузка ABI из файлов
         self.erc20_abi = self.load_abi('erc20.abi')
@@ -177,10 +204,11 @@ class ArbitrageBot:
         
         # Остановка бота при ошибке загрузки
         if not self.erc20_abi or not self.router_abi or not self.factory_abi:
-            error_msg = "Критическая ошибка: не загружены необходимые ABI! Бот остановлен."
+            error_msg = "Критическая ошибка: не загружены необходимые ABI!"
             logging.error(error_msg)
             self.send_telegram_message(f"🚨 {error_msg}")
-            sys.exit(1)
+            if not TEST_MODE:
+                sys.exit(1)
 
     def init_web3(self):
         """Инициализирует соединение с блокчейном"""
@@ -361,6 +389,9 @@ class ArbitrageBot:
         contract = self.w3.eth.contract(address=token_address, abi=self.erc20_abi)
         
         try:
+            if TEST_MODE and not address:
+                # В тестовом режиме без адреса считаем, что у нас достаточно средств
+                return 1000000.0
             balance = contract.functions.balanceOf(address).call()
             decimals = self.get_token_decimals(token_symbol)
             return balance / (10 ** decimals)
@@ -909,10 +940,13 @@ class ArbitrageBot:
         """Основной цикл работы бота"""
         # Проверка настроек
         if not PRIVATE_KEY or not WALLET_ADDRESS:
-            error_msg = "PRIVATE_KEY или WALLET_ADDRESS не установлены!"
-            logging.error(error_msg)
-            self.send_telegram_message(f"⚠️ {error_msg}")
-            return
+            if TEST_MODE:
+                logging.info("Тестовый режим: PRIVATE_KEY/WALLET_ADDRESS не заданы, торги отключены")
+            else:
+                error_msg = "PRIVATE_KEY или WALLET_ADDRESS не установлены!"
+                logging.error(error_msg)
+                self.send_telegram_message(f"⚠️ {error_msg}")
+                return
         
         # Стартовое сообщение
         start_msg = (
